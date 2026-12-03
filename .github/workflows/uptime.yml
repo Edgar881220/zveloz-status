@@ -16,16 +16,31 @@ jobs:
       - name: Check endpoints
         run: |
           FAILED=""
+          DEGRADED=""
+          REPORT=""
           check() {
-            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -L "$1" || echo 000)
-            echo "$1 -> HTTP $code"
-            if [ "$code" != "200" ]; then FAILED="${FAILED}${1} → HTTP ${code}\n"; fi
+            # $1 url, $2 umbral degradacion en segundos
+            out=$(curl -s -o /dev/null -w "%{http_code} %{time_starttransfer}" --max-time 25 -L "$1" || echo "000 99")
+            code=$(echo "$out" | cut -d' ' -f1)
+            ttfb=$(echo "$out" | cut -d' ' -f2)
+            echo "$1 -> HTTP $code ttfb ${ttfb}s"
+            REPORT="${REPORT}${1} → HTTP ${code} ttfb ${ttfb}s\n"
+            if [ "$code" != "200" ]; then
+              FAILED="${FAILED}${1} → HTTP ${code}\n"
+            elif [ "$(echo "$ttfb > $2" | bc -l)" = "1" ]; then
+              DEGRADED="${DEGRADED}${1} → ttfb ${ttfb}s (umbral ${2}s)\n"
+            fi
           }
-          check "https://zveloz.com/"
-          check "https://api.zveloz.com/api/healthz"
-          check "https://api.zveloz.com/api/app/settings"
+          # healthz/settings NUNCA cachean (CF bypass) — miden origen+transito real;
+          # la home cacheada en CF enmascara degradacion de origen.
+          check "https://api.zveloz.com/api/healthz" 4
+          check "https://api.zveloz.com/api/app/settings" 5
+          check "https://zveloz.com/" 4
+          printf "%b" "$REPORT" > report.txt
           printf "%b" "$FAILED" > failed.txt
+          printf "%b" "$DEGRADED" > degraded.txt
           if [ -s failed.txt ]; then echo "OUTAGE=true" >> "$GITHUB_ENV"; fi
+          if [ ! -s failed.txt ] && [ -s degraded.txt ]; then echo "DEGRADED=true" >> "$GITHUB_ENV"; fi
 
       - name: Open or update outage issue
         if: env.OUTAGE == 'true'
@@ -47,27 +62,62 @@ jobs:
             gh issue comment "$ISSUE" --body "$BODY"
           else
             gh issue create --title "OUTAGE: ZVELOZ caido" --label outage --body "$BODY"
+            echo "NEW_ISSUE=true" >> "$GITHUB_ENV"
           fi
 
-      - name: Send alert email
-        if: env.OUTAGE == 'true'
+      - name: Open or update degradation issue
+        if: env.DEGRADED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEGRADED=$(cat degraded.txt)
+          REPORT=$(cat report.txt)
+          BODY="**Degradacion detectada** $(date -u '+%Y-%m-%d %H:%M') UTC
+
+          Endpoints lentos (origen o transito internacional degradado — ver
+          postmortem 2026-12-03 en BITACORA: puede ser transito Colombia↔Contabo,
+          no necesariamente el servidor):
+
+          \`\`\`
+          $DEGRADED
+          \`\`\`
+
+          Reporte completo:
+
+          \`\`\`
+          $REPORT
+          \`\`\`
+
+          cc @Edgar881220"
+          ISSUE=$(gh issue list --label degradation --state open --json number --jq '.[0].number' || true)
+          if [ -n "$ISSUE" ]; then
+            gh issue comment "$ISSUE" --body "$BODY"
+          else
+            gh issue create --title "DEGRADED: ZVELOZ lento" --label degradation --body "$BODY"
+            echo "NEW_ISSUE=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Send alert email (solo al abrir incidente — no cada 5min)
+        if: env.NEW_ISSUE == 'true'
         uses: dawidd6/action-send-mail@v3
         with:
           server_address: ${{ secrets.MAIL_HOST }}
           server_port: ${{ secrets.MAIL_PORT }}
           username: ${{ secrets.MAIL_USERNAME }}
           password: ${{ secrets.MAIL_PASSWORD }}
-          subject: "ZVELOZ: servicio caido ({{github.run_id}})"
+          subject: "ZVELOZ: incidente abierto (caida o degradacion)"
           to: ${{ secrets.ALERT_EMAIL }}
           from: ${{ secrets.MAIL_FROM }}
-          body: file://failed.txt
+          body: file://report.txt
 
-      - name: Close outage issue when recovered
-        if: env.OUTAGE != 'true'
+      - name: Close issues when recovered
+        if: env.OUTAGE != 'true' && env.DEGRADED != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ISSUE=$(gh issue list --label outage --state open --json number --jq '.[0].number' || true)
-          if [ -n "$ISSUE" ]; then
-            gh issue close "$ISSUE" --comment "Recuperado $(date -u '+%Y-%m-%d %H:%M') UTC — todos los endpoints OK."
-          fi
+          for LABEL in outage degradation; do
+            ISSUE=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number' || true)
+            if [ -n "$ISSUE" ]; then
+              gh issue close "$ISSUE" --comment "Recuperado $(date -u '+%Y-%m-%d %H:%M') UTC — endpoints OK y latencias normales."
+            fi
+          done
